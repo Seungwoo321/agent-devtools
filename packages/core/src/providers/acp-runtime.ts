@@ -28,18 +28,23 @@
  */
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { Readable, Writable } from 'node:stream';
+// The `unstable` entry is deliberate: the stable response schema strips
+// `PromptResponse.usage`, which `acp.result` events carry.
 import {
-  ClientSideConnection,
+  client,
+  methods,
   ndJsonStream,
   PROTOCOL_VERSION,
-  type Client,
+  type ClientConnection,
   type ContentBlock,
   type PermissionOption,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import {
   DEFAULT_PERMISSION_POLICY,
   type AcpAvailableCommand,
@@ -99,6 +104,9 @@ export interface CreateDefaultAcpRuntimeOptions {
 }
 
 const DEFAULT_KILL_GRACE_PERIOD_MS = 2000;
+
+/** Session config option the agent exposes for model selection. */
+const MODEL_CONFIG_ID = 'model';
 
 /**
  * How long {@link AcpChild.listCommands} waits for the agent's advertised
@@ -227,9 +235,9 @@ interface SessionEntry {
   /** Resolves when the previous prompt on this session finishes, so the next can start. */
   lastDone: Promise<void>;
   /**
-   * Last model applied to this session via `session/set_model`, or undefined
+   * Last model applied to this session via the `model` config option, or undefined
    * if none has been applied (the session runs on the agent's default). Used
-   * to skip a redundant `set_model` round-trip when the requested model is
+   * to skip a redundant round-trip when the requested model is
    * unchanged across turns.
    */
   appliedModel?: string;
@@ -256,18 +264,18 @@ interface SessionEntry {
 class AcpChild {
   /** clientSessionId → entry. */
   private readonly sessions = new Map<string, SessionEntry>();
-  /** acpSessionId → entry (reverse lookup for Client callbacks). */
+  /** acpSessionId → entry (reverse lookup for client handlers). */
   private readonly bySessionId = new Map<string, SessionEntry>();
   /** Set when shutdown() is called so further runs reject cleanly. */
   private shuttingDown = false;
 
   private constructor(
-    private readonly conn: ClientSideConnection,
+    private readonly conn: ClientConnection,
     private readonly handle: AcpSpawnHandle,
     private readonly deps: PoolDeps,
     /**
      * Captured from `InitializeResponse.agentCapabilities.loadSession`.
-     * When false the runtime must never call `conn.loadSession` — the
+     * When false the runtime must never call `session/load` — the
      * agent will reject it. Claude Code's agent advertises `true`; other
      * agents may not.
      */
@@ -277,43 +285,45 @@ class AcpChild {
   static async spawn(deps: PoolDeps): Promise<AcpChild> {
     const handle = await deps.spawnAgent();
     const stream = ndJsonStream(handle.writable, handle.readable);
-    // Chicken-and-egg: the `Client` callbacks need to reach the AcpChild
-    // (for session routing), but AcpChild's constructor needs the `conn`
-    // (which is built from the client). Stash the child in a const box so
-    // the callbacks see the binding and we don't need a reassigned `let`.
+    // Chicken-and-egg: the client handlers need to reach the AcpChild (for
+    // session routing), but AcpChild's constructor needs the connection
+    // (which is built from those handlers). Stash the child in a const box so
+    // the handlers see the binding and we don't need a reassigned `let`.
     const ref: { value: AcpChild | undefined } = { value: undefined };
-    const client: Client = {
-      async sessionUpdate(notification: SessionNotification): Promise<void> {
-        const self = ref.value;
-        if (!self) return;
-        const entry = self.bySessionId.get(notification.sessionId);
-        if (!entry) return;
-        // Capture the slash command catalogue regardless of whether a run is
-        // in flight. The agent advertises it right after `newSession` (no
-        // prompt), so the model-free `listCommands` path depends on this
-        // being stashed outside any run's queue.
-        const commands = extractAvailableCommands(notification.update);
-        if (commands) {
-          entry.latestCommands = commands;
-          const waiters = [...entry.commandWaiters];
-          entry.commandWaiters.clear();
-          for (const resolve of waiters) resolve(commands);
-        }
-        entry.current?.queue.push({
-          kind: 'notification',
-          sessionUpdate: notification.update,
-        });
-      },
-      async requestPermission(req: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-        const self = ref.value;
-        const state = self?.bySessionId.get(req.sessionId)?.current;
-        const mode = state?.permissionMode ?? 'default';
-        const policy = state?.permissionPolicy ?? DEFAULT_PERMISSION_POLICY;
-        return decidePermission(req, mode, policy);
-      },
+    const onSessionUpdate = (notification: SessionNotification): void => {
+      const self = ref.value;
+      if (!self) return;
+      const entry = self.bySessionId.get(notification.sessionId);
+      if (!entry) return;
+      // Capture the slash command catalogue regardless of whether a run is
+      // in flight. The agent advertises it right after `newSession` (no
+      // prompt), so the model-free `listCommands` path depends on this
+      // being stashed outside any run's queue.
+      const commands = extractAvailableCommands(notification.update);
+      if (commands) {
+        entry.latestCommands = commands;
+        const waiters = [...entry.commandWaiters];
+        entry.commandWaiters.clear();
+        for (const resolve of waiters) resolve(commands);
+      }
+      entry.current?.queue.push({
+        kind: 'notification',
+        sessionUpdate: notification.update,
+      });
     };
-    const conn = new ClientSideConnection(() => client, stream);
-    const initResponse = await conn.initialize({
+    const onRequestPermission = (req: RequestPermissionRequest): RequestPermissionResponse => {
+      const state = ref.value?.bySessionId.get(req.sessionId)?.current;
+      const mode = state?.permissionMode ?? 'default';
+      const policy = state?.permissionPolicy ?? DEFAULT_PERMISSION_POLICY;
+      return decidePermission(req, mode, policy);
+    };
+    const conn = client()
+      .onNotification(methods.client.session.update, ({ params }) => onSessionUpdate(params))
+      .onRequest(methods.client.session.requestPermission, ({ params }) =>
+        onRequestPermission(params),
+      )
+      .connect(stream);
+    const initResponse = await conn.agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
@@ -357,7 +367,7 @@ class AcpChild {
         return;
       }
 
-      // Apply the requested model before the prompt. `session/set_model`
+      // Apply the requested model before the prompt. Setting it
       // mutates shared session state, so it runs inside the per-session
       // serialization (after `await previous`) and only when the model
       // actually changes, to avoid a redundant round-trip every turn. The
@@ -365,9 +375,10 @@ class AcpChild {
       // surfaced rather than silently running the prompt on the wrong model.
       if (params.model !== undefined && params.model !== entry.appliedModel) {
         try {
-          await this.conn.unstable_setSessionModel({
+          await this.conn.agent.request(methods.agent.session.setConfigOption, {
             sessionId: entry.acpSessionId,
-            modelId: params.model,
+            configId: MODEL_CONFIG_ID,
+            value: params.model,
           });
           entry.appliedModel = params.model;
         } catch (error) {
@@ -387,13 +398,15 @@ class AcpChild {
         // Cancel the in-flight prompt, but leave the queue open so the
         // agent's final notifications (and `stopReason: 'cancelled'`
         // result) can still be observed.
-        void this.conn.cancel({ sessionId: entry.acpSessionId }).catch(() => undefined);
+        void this.conn.agent
+          .notify(methods.agent.session.cancel, { sessionId: entry.acpSessionId })
+          .catch(() => undefined);
       };
       params.signal.addEventListener('abort', onAbort, { once: true });
 
       const promptTurn = (async (): Promise<void> => {
         try {
-          const result = await this.conn.prompt({
+          const result = await this.conn.agent.request(methods.agent.session.prompt, {
             sessionId: entry.acpSessionId,
             prompt: await buildPromptContent(params),
           });
@@ -489,7 +502,11 @@ class AcpChild {
       const stored = await store.get(cwd, clientSessionId);
       if (stored !== undefined) {
         try {
-          await this.conn.loadSession({ cwd, mcpServers: [], sessionId: stored });
+          await this.conn.agent.request(methods.agent.session.load, {
+            cwd,
+            mcpServers: [],
+            sessionId: stored,
+          });
           const raced = this.sessions.get(clientSessionId);
           if (raced) return raced;
           return this.registerSession(clientSessionId, cwd, stored);
@@ -503,7 +520,10 @@ class AcpChild {
       }
     }
 
-    const session = await this.conn.newSession({ cwd, mcpServers: [] });
+    const session = await this.conn.agent.request(methods.agent.session.new, {
+      cwd,
+      mcpServers: [],
+    });
     // Re-check after the await: a concurrent caller may have minted the
     // session in the meantime. If so, keep the winner and drop ours.
     const raced = this.sessions.get(clientSessionId);
@@ -546,7 +566,9 @@ class AcpChild {
     this.shuttingDown = true;
     for (const entry of this.sessions.values()) {
       if (entry.current) {
-        await this.conn.cancel({ sessionId: entry.acpSessionId }).catch(() => undefined);
+        await this.conn.agent
+          .notify(methods.agent.session.cancel, { sessionId: entry.acpSessionId })
+          .catch(() => undefined);
       }
     }
     await shutdownProcess(this.handle, this.deps.killGracePeriodMs);
@@ -707,20 +729,35 @@ function toErrorPayload(error: unknown): { name: string; message: string } {
 }
 
 /**
+ * The agent writes per-session phase timings to stderr unless it is given a log
+ * directory. They would fill the dev-server terminal on every session, so drop
+ * them; anything reporting an error or failure still gets through.
+ */
+export function isAgentDiagnostic(line: string): boolean {
+  return (
+    /^\[(session\/[a-z]+|idle-compaction|authStatus)\]/.test(line) && !/error|fail/i.test(line)
+  );
+}
+
+/**
  * Production spawner. Locates the ACP agent binary via Node's resolver so we
  * don't depend on `.bin/` PATH layout (which differs across pnpm/npm/yarn).
  */
 function defaultSpawnAgent(): AcpSpawnHandle {
   const require = createRequire(import.meta.url);
   // The package's `bin.claude-agent-acp` field points at `dist/index.js`.
-  // Resolving that file directly lets us spawn it under the host `node`.
-  const binPath = require.resolve('@agentclientprotocol/claude-agent-acp/dist/index.js');
+  // Its `exports` map does not expose that file, so resolve the manifest and
+  // join the path, then spawn it under the host `node`.
+  const manifest = require.resolve('@agentclientprotocol/claude-agent-acp/package.json');
+  const binPath = join(dirname(manifest), 'dist/index.js');
   const child = spawn(process.execPath, [binPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  child.stderr?.on('data', (chunk: Buffer): void => {
-    process.stderr.write(`[acp-child] ${chunk.toString()}`);
-  });
+  if (child.stderr) {
+    createInterface({ input: child.stderr }).on('line', (line): void => {
+      if (!isAgentDiagnostic(line)) process.stderr.write(`[acp-child] ${line}\n`);
+    });
+  }
   return {
     writable: Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
     readable: Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,

@@ -41,7 +41,7 @@
  *   `plan` / `default` modes still cancel every request — `plan` is
  *   read-only and `default` has no prompt surface in this transport.
  */
-import type { StopReason, Usage } from '@agentclientprotocol/sdk';
+import type { StopReason, Usage } from '@agentclientprotocol/sdk/unstable';
 import type { FileTools } from '../files/index.js';
 import type { AgentStreamFactory, AvailableCommand, CommandLister } from '../server/app.js';
 import { createDefaultAcpRuntime } from './acp-runtime.js';
@@ -167,7 +167,7 @@ export interface AcpRunParams {
   /**
    * Model to run this turn on, e.g. an alias (`'opus'`, `'sonnet'`,
    * `'haiku'`) or a full model id. The runtime applies it with
-   * `session/set_model` before the prompt; the agent resolves aliases to
+   * the `model` session config option before the prompt; the agent resolves aliases to
    * canonical ids. Omitted means "keep the session's current model" — for a
    * fresh session that is the agent's default, matching the widget's
    * `Default` choice.

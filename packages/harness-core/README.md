@@ -25,7 +25,7 @@ pnpm add @agent-devtools/harness-core
 
 Optional peer dependencies (install only what you actually use):
 
-- `@anthropic-ai/claude-agent-sdk >= 0.2.140` — required by `ClaudeAgentSDKProvider`.
+- `@anthropic-ai/claude-agent-sdk` `^0.2.141 || ^0.3.143` — required by `ClaudeAgentSDKProvider`.
 - `@langchain/langgraph >= 1.3.0` — required by the `langgraph` loop strategy.
 
 ## Usage

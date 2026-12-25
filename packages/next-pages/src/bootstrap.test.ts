@@ -6,6 +6,7 @@ const transportSpy = vi.fn((args: unknown) => ({ kind: 'transport', args }));
 vi.mock('@agent-devtools/react', () => ({
   mountAgentDevtools: (options: unknown) => mountSpy(options),
   createDefaultTransport: (args: unknown) => transportSpy(args),
+  createAgentCommandsFetcher: () => () => Promise.resolve([]),
 }));
 
 describe('bootstrapAgentDevtools', () => {

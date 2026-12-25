@@ -68,8 +68,11 @@
     "directory": "packages/core"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.33.1",
-    "@agentclientprotocol/sdk": "0.21.1",
-    "@anthropic-ai/claude-agent-sdk": "0.2.140"
+    "@agentclientprotocol/claude-agent-acp": "0.118.1",
+    "@agentclientprotocol/sdk": "2.15.0",
+    "@anthropic-ai/claude-agent-sdk": "0.3.347",
+    "@anthropic-ai/sdk": ">=0.93.0 <2",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "zod": "^4.6.6"
   }
 }

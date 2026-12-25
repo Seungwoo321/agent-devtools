@@ -9,29 +9,24 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  AgentSideConnection,
+  agent,
+  methods,
   ndJsonStream,
   PROTOCOL_VERSION,
-  type Agent,
-  type AuthenticateRequest,
-  type AuthenticateResponse,
+  type AgentConnection,
   type CancelNotification,
   type InitializeRequest,
-  type InitializeResponse,
   type LoadSessionRequest,
   type LoadSessionResponse,
   type NewSessionRequest,
   type NewSessionResponse,
   type PromptRequest,
-  type PromptResponse,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
-  type SetSessionModeRequest,
-  type SetSessionModeResponse,
-  type SetSessionModelRequest,
-  type SetSessionModelResponse,
-} from '@agentclientprotocol/sdk';
-import { createDefaultAcpRuntime, type AcpSpawnHandle } from './acp-runtime.js';
+} from '@agentclientprotocol/sdk/unstable';
+import { createDefaultAcpRuntime, isAgentDiagnostic, type AcpSpawnHandle } from './acp-runtime.js';
 import type { AcpEvent, AcpRunParams } from './acp.js';
 import type { AcpSessionStore } from './acp-session-store.js';
 
@@ -42,7 +37,7 @@ import type { AcpSessionStore } from './acp-session-store.js';
 /**
  * Build a connected pair of byte streams in memory. Returns the two
  * halves: one for the client side (what `spawnAgent` returns) and one
- * for the fake-agent side (what we wrap with `AgentSideConnection`).
+ * for the fake-agent side (what the fake agent app connects to).
  */
 function pairedStreams(): {
   clientSide: { writable: WritableStream<Uint8Array>; readable: ReadableStream<Uint8Array> };
@@ -65,12 +60,14 @@ function pairedStreams(): {
 interface FakeAgentOptions {
   /** What to report from `initialize`. Default: loadSession=true. */
   loadSessionCapability?: boolean;
+  /** When set, the agent asks this permission during the prompt turn. */
+  permissionRequest?: Omit<RequestPermissionRequest, 'sessionId'>;
   /** Override how `loadSession` responds (default: succeed). */
   loadSession?: (req: LoadSessionRequest) => Promise<LoadSessionResponse>;
   /** Override how `newSession` responds (default: sequential ids). */
   newSession?: (req: NewSessionRequest) => Promise<NewSessionResponse>;
-  /** Override how `unstable_setSessionModel` responds (default: succeed). */
-  setSessionModel?: (req: SetSessionModelRequest) => Promise<SetSessionModelResponse>;
+  /** Override how setting the `model` config option responds (default: succeed). */
+  setSessionModel?: (req: SetSessionConfigOptionRequest) => Promise<SetSessionConfigOptionResponse>;
   /**
    * When set, the agent emits an `available_commands_update` notification
    * for each minted session right after `newSession` resolves — mirroring
@@ -90,7 +87,8 @@ interface FakeAgentRecorder {
   loadSessionCalls: LoadSessionRequest[];
   promptCalls: PromptRequest[];
   cancelCalls: CancelNotification[];
-  setModelCalls: SetSessionModelRequest[];
+  setModelCalls: SetSessionConfigOptionRequest[];
+  permissionResponses: RequestPermissionResponse[];
 }
 
 interface FakeAgentHarness {
@@ -110,6 +108,7 @@ function startFakeAgent(options: FakeAgentOptions = {}): FakeAgentHarness {
     promptCalls: [],
     cancelCalls: [],
     setModelCalls: [],
+    permissionResponses: [],
   };
 
   let sessionCounter = 0;
@@ -126,7 +125,9 @@ function startFakeAgent(options: FakeAgentOptions = {}): FakeAgentHarness {
     };
   };
 
-  const defaultSetSessionModel: NonNullable<FakeAgentOptions['setSessionModel']> = async () => ({});
+  const defaultSetSessionModel: NonNullable<FakeAgentOptions['setSessionModel']> = async () => ({
+    configOptions: [],
+  });
 
   const loadSessionImpl = options.loadSession ?? defaultLoadSession;
   const newSessionImpl = options.newSession ?? defaultNewSession;
@@ -134,12 +135,12 @@ function startFakeAgent(options: FakeAgentOptions = {}): FakeAgentHarness {
   const loadSessionCapability = options.loadSessionCapability ?? true;
   const commandsOnNewSession = options.commandsOnNewSession;
 
-  // Box so the agent methods can reach the connection (for emitting
+  // Box so the agent handlers can reach the connection (for emitting
   // notifications) without a reassigned `let` in TDZ during construction.
-  const connRef: { value: AgentSideConnection | undefined } = { value: undefined };
+  const connRef: { value: AgentConnection | undefined } = { value: undefined };
 
-  const agent: Agent = {
-    async initialize(params: InitializeRequest): Promise<InitializeResponse> {
+  const app = agent()
+    .onRequest(methods.agent.initialize, ({ params }) => {
       recorder.initializeCalls.push(params);
       return {
         protocolVersion: PROTOCOL_VERSION,
@@ -148,16 +149,13 @@ function startFakeAgent(options: FakeAgentOptions = {}): FakeAgentHarness {
         },
         authMethods: [],
       };
-    },
-    async authenticate(_params: AuthenticateRequest): Promise<AuthenticateResponse> {
-      return {};
-    },
-    async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
+    })
+    .onRequest(methods.agent.session.new, async ({ params }) => {
       recorder.newSessionCalls.push(params);
       const response = await newSessionImpl(params);
       if (commandsOnNewSession) {
         const emit = (): void => {
-          void connRef.value?.sessionUpdate({
+          void connRef.value?.client.notify(methods.client.session.update, {
             sessionId: response.sessionId,
             update: {
               sessionUpdate: 'available_commands_update',
@@ -173,39 +171,37 @@ function startFakeAgent(options: FakeAgentOptions = {}): FakeAgentHarness {
         setTimeout(emit, commandsOnNewSession.delayMs ?? 0);
       }
       return response;
-    },
-    async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+    })
+    .onRequest(methods.agent.session.load, ({ params }) => {
       recorder.loadSessionCalls.push(params);
       return loadSessionImpl(params);
-    },
-    async prompt(params: PromptRequest): Promise<PromptResponse> {
+    })
+    .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       recorder.promptCalls.push(params);
-      return { stopReason: 'end_turn' };
-    },
-    async cancel(params: CancelNotification): Promise<void> {
+      if (options.permissionRequest) {
+        recorder.permissionResponses.push(
+          await client.request(methods.client.session.requestPermission, {
+            sessionId: params.sessionId,
+            ...options.permissionRequest,
+          }),
+        );
+      }
+      return {
+        stopReason: 'end_turn' as const,
+        usage: { inputTokens: 3, outputTokens: 5, totalTokens: 8 },
+      };
+    })
+    .onNotification(methods.agent.session.cancel, ({ params }) => {
       recorder.cancelCalls.push(params);
-    },
-    async setSessionMode(_params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
-      return {};
-    },
-    async setSessionConfigOption(
-      _params: SetSessionConfigOptionRequest,
-    ): Promise<SetSessionConfigOptionResponse> {
-      return { configOptions: [] };
-    },
-    async unstable_setSessionModel(
-      params: SetSessionModelRequest,
-    ): Promise<SetSessionModelResponse> {
+    })
+    .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
       recorder.setModelCalls.push(params);
       return setSessionModelImpl(params);
-    },
-  };
+    });
 
-  // Wire up an AgentSideConnection on the agent side of the pair.
-  const stream = ndJsonStream(agentSide.writable, agentSide.readable);
-  // The connection starts processing eagerly once constructed. We retain it
-  // so the agent methods can emit `sessionUpdate` notifications to the client.
-  connRef.value = new AgentSideConnection(() => agent, stream);
+  // Wire the fake agent app to the agent side of the pair. We retain the
+  // connection so handlers can emit `session/update` to the client.
+  connRef.value = app.connect(ndJsonStream(agentSide.writable, agentSide.readable));
 
   let exitedResolve: () => void = () => undefined;
   const exited = new Promise<void>((resolve) => {
@@ -495,22 +491,54 @@ describe('createDefaultAcpRuntime — model selection', () => {
     return { runtime, harness };
   }
 
-  it('applies the requested model via session/set_model before prompting', async () => {
+  it('applies the requested model via the model config option before prompting', async () => {
     const { runtime, harness } = setup();
     const events = await collect(runtime.run(makeRunParams({ model: 'opus' })));
     expect(events.some((e) => e.kind === 'error')).toBe(false);
 
     expect(harness.recorder.setModelCalls).toHaveLength(1);
-    expect(harness.recorder.setModelCalls[0]).toEqual({
+    expect(harness.recorder.setModelCalls[0]).toMatchObject({
       sessionId: 'acp-session-1',
-      modelId: 'opus',
+      configId: 'model',
+      value: 'opus',
     });
     // The model is set before the prompt is dispatched.
     expect(harness.recorder.promptCalls).toHaveLength(1);
     expect(harness.recorder.promptCalls[0]?.sessionId).toBe('acp-session-1');
   });
 
-  it('never calls session/set_model when no model is requested', async () => {
+  it('carries the prompt response usage through to the result event', async () => {
+    const { runtime } = setup();
+    const events = await collect(runtime.run(makeRunParams()));
+    expect(events).toContainEqual({
+      kind: 'result',
+      stopReason: 'end_turn',
+      usage: { inputTokens: 3, outputTokens: 5, totalTokens: 8 },
+    });
+  });
+
+  it.each([
+    ['edit', { outcome: 'selected', optionId: 'allow' }],
+    ['execute', { outcome: 'cancelled' }],
+  ] as const)('answers an agent permission request for %s over the wire', async (kind, outcome) => {
+    const { runtime, harness } = setup({
+      permissionRequest: {
+        toolCall: { toolCallId: 't1', kind },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    });
+    await collect(runtime.run(makeRunParams()));
+    expect(harness.recorder.permissionResponses).toEqual([{ outcome }]);
+  });
+
+  it('drops agent phase timings from stderr but keeps failures', () => {
+    expect(isAgentDiagnostic('[session/create] sessionId=a phase=settings')).toBe(true);
+    expect(isAgentDiagnostic('[idle-compaction] skip: below minimum')).toBe(true);
+    expect(isAgentDiagnostic('[session/models] phase=set-model outcome=error')).toBe(false);
+    expect(isAgentDiagnostic('Error during cleanup: boom')).toBe(false);
+  });
+
+  it('never calls the model config option when no model is requested', async () => {
     const { runtime, harness } = setup();
     const events = await collect(runtime.run(makeRunParams()));
     expect(events.some((e) => e.kind === 'error')).toBe(false);
@@ -519,29 +547,29 @@ describe('createDefaultAcpRuntime — model selection', () => {
     expect(harness.recorder.promptCalls).toHaveLength(1);
   });
 
-  it('skips the redundant set_model round-trip when the model is unchanged across turns', async () => {
+  it('skips the redundant model-set round-trip when the model is unchanged across turns', async () => {
     const { runtime, harness } = setup();
 
     await collect(runtime.run(makeRunParams({ model: 'sonnet' })));
     await collect(runtime.run(makeRunParams({ model: 'sonnet' })));
 
-    // Same session reused across both turns, but set_model fired only once.
+    // Same session reused across both turns, but model-set fired only once.
     expect(harness.recorder.newSessionCalls).toHaveLength(1);
     expect(harness.recorder.setModelCalls).toHaveLength(1);
     expect(harness.recorder.promptCalls).toHaveLength(2);
   });
 
-  it('re-applies set_model when the requested model changes between turns', async () => {
+  it('re-applies model-set when the requested model changes between turns', async () => {
     const { runtime, harness } = setup();
 
     await collect(runtime.run(makeRunParams({ model: 'sonnet' })));
     await collect(runtime.run(makeRunParams({ model: 'opus' })));
 
     expect(harness.recorder.setModelCalls).toHaveLength(2);
-    expect(harness.recorder.setModelCalls.map((c) => c.modelId)).toEqual(['sonnet', 'opus']);
+    expect(harness.recorder.setModelCalls.map((c) => c.value)).toEqual(['sonnet', 'opus']);
   });
 
-  it('surfaces an error event and aborts the turn when set_model rejects', async () => {
+  it('surfaces an error event and aborts the turn when model-set rejects', async () => {
     const { runtime, harness } = setup({
       setSessionModel: async () => {
         throw new Error('unknown model alias');
