@@ -53,7 +53,8 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           cache: pnpm
 
-      # Trusted Publishing requires npm >= 11.5.1; what Node bundles is older. Stay # on 11: npm 12 does not run on the Node version pinned in .nvmrc.
+      # Trusted Publishing requires npm >= 11.5.1; what Node bundles is older.
+      # Stay on 11: npm 12 does not run on the Node version pinned in .nvmrc.
       - name: Update npm for trusted publishing
         run: npm install -g npm@11
 
