@@ -137,7 +137,7 @@ overlay 한 개로 구성된다. 각 조각이 호스트 페이지 DOM 안에서
   두 provider 모두 이 alias 를 공유 Claude Agent SDK resolver 로 풀어내므로
   별도의 모델 discovery 왕복이 필요 없다. SDK provider 는 alias 를 `query()`
   의 `model` 옵션으로 넘기고, ACP provider 는 세션 성립 후 프롬프트 전에
-  `session/set_model` 로 적용한다 (`packages/widget-core/src/settings/types.ts:31`).
+  `model` session config option 으로 적용한다 (`packages/widget-core/src/settings/types.ts:31`).
 
 - **Permission Mode** — `requestPermission` 콜백에 대한 일괄 정책. 다섯 가지:
   - `default` — 모든 권한 요청 거절.
