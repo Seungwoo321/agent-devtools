@@ -1,5 +1,13 @@
 # @agent-devtools/next-pages
 
+## 1.3.4
+
+### Patch Changes
+
+- Updated dependencies [[`1b8185f`](https://github.com/Seungwoo321/agent-devtools/commit/1b8185f6a15c9ae0e4de458bae8ae20a6eb2289b)]:
+  - @agent-devtools/core@1.3.4
+  - @agent-devtools/react@1.3.4
+
 ## 1.3.4-beta.0
 
 ### Patch Changes
