@@ -164,7 +164,7 @@ There are four settings.
   Both providers resolve the alias through the shared Claude Agent SDK
   resolver, so no live model-discovery round-trip is needed. The SDK
   provider forwards the alias as the `query()` `model` option; the ACP
-  provider applies it with `session/set_model` after the session is
+  provider applies it through the `model` session config option after the session is
   established and before the prompt is dispatched
   (`packages/widget-core/src/settings/types.ts:31`).
 

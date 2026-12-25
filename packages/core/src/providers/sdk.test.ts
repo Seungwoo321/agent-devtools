@@ -399,6 +399,7 @@ describe('createSdkProvider', () => {
       signal: new AbortController().signal,
       suggestions: [] as PermissionUpdate[],
       toolUseID: 'tu-1',
+      requestId: 'req-1',
     };
 
     it("does NOT install canUseTool when permissionMode is 'bypassPermissions'", async () => {
@@ -417,7 +418,7 @@ describe('createSdkProvider', () => {
       );
       expect(canUseTool).toBeDefined();
       for (const tool of ['Read', 'Glob', 'Grep', 'WebSearch'] as const) {
-        const result: PermissionResult = await canUseTool!(tool, { path: '/x' }, NOOP_OPTIONS);
+        const result: PermissionResult = (await canUseTool!(tool, { path: '/x' }, NOOP_OPTIONS))!;
         expect(result.behavior).toBe('allow');
       }
     });
@@ -426,7 +427,7 @@ describe('createSdkProvider', () => {
       const canUseTool = await captureCanUseTool(
         makeCtx({ permissionMode: 'acceptEdits', permissionPolicy: SAFE_POLICY }),
       );
-      const result = await canUseTool!('Edit', { file_path: '/x' }, NOOP_OPTIONS);
+      const result = (await canUseTool!('Edit', { file_path: '/x' }, NOOP_OPTIONS))!;
       expect(result.behavior).toBe('allow');
     });
 
@@ -435,7 +436,7 @@ describe('createSdkProvider', () => {
         makeCtx({ permissionMode: 'acceptEdits', permissionPolicy: SAFE_POLICY }),
       );
       for (const tool of ['Bash', 'WebFetch', 'mcp__server__tool'] as const) {
-        const result = await canUseTool!(tool, {}, NOOP_OPTIONS);
+        const result = (await canUseTool!(tool, {}, NOOP_OPTIONS))!;
         expect(result.behavior).toBe('deny');
         if (result.behavior === 'deny') {
           expect(result.message).toMatch(new RegExp(tool.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -454,7 +455,7 @@ describe('createSdkProvider', () => {
       const canUseTool = await captureCanUseTool(
         makeCtx({ permissionMode: 'acceptEdits', permissionPolicy: denyAll }),
       );
-      const result = await canUseTool!('Edit', { file_path: '/x' }, NOOP_OPTIONS);
+      const result = (await canUseTool!('Edit', { file_path: '/x' }, NOOP_OPTIONS))!;
       expect(result.behavior).toBe('deny');
       if (result.behavior === 'deny') {
         expect(result.interrupt).toBe(true);
@@ -468,15 +469,15 @@ describe('createSdkProvider', () => {
         makeCtx({ permissionMode: 'acceptEdits', permissionPolicy: OPEN_POLICY }),
         { permissionPolicy: SAFE_POLICY },
       );
-      const result = await canUseTool!('Bash', { command: 'ls' }, NOOP_OPTIONS);
+      const result = (await canUseTool!('Bash', { command: 'ls' }, NOOP_OPTIONS))!;
       expect(result.behavior).toBe('allow');
     });
 
     it('falls back to safe defaults when neither provider nor request supplies a policy', async () => {
       const canUseTool = await captureCanUseTool(makeCtx({ permissionMode: 'acceptEdits' }));
-      const bash = await canUseTool!('Bash', { command: 'ls' }, NOOP_OPTIONS);
+      const bash = (await canUseTool!('Bash', { command: 'ls' }, NOOP_OPTIONS))!;
       expect(bash.behavior).toBe('deny');
-      const edit = await canUseTool!('Edit', { file_path: '/x' }, NOOP_OPTIONS);
+      const edit = (await canUseTool!('Edit', { file_path: '/x' }, NOOP_OPTIONS))!;
       expect(edit.behavior).toBe('allow');
     });
   });

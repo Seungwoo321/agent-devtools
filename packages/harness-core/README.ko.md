@@ -25,7 +25,7 @@ pnpm add @agent-devtools/harness-core
 
 선택적 peer 의존성 (실제 사용하는 것만 설치):
 
-- `@anthropic-ai/claude-agent-sdk >= 0.2.140` — `ClaudeAgentSDKProvider` 사용 시 필요.
+- `@anthropic-ai/claude-agent-sdk` `^0.2.141 || ^0.3.143` — `ClaudeAgentSDKProvider` 사용 시 필요.
 - `@langchain/langgraph >= 1.3.0` — `langgraph` loop 전략 사용 시 필요.
 
 ## 사용법

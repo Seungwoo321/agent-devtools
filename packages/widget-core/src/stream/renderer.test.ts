@@ -1,3 +1,7 @@
+// @vitest-environment jsdom
+// jsdom, not the package default happy-dom: happy-dom's `Node.prototype.nodeName`
+// getter returns "" for elements, and DOMPurify reads tag names through it, so
+// sanitising silently does nothing there. The XSS guard below needs a real DOM.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { PickedEvidence } from '../context/types.js';
 import { createStreamRenderer } from './renderer.js';
